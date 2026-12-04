@@ -2,14 +2,16 @@ package io.kestra.plugin.zendesk;
 
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import io.kestra.core.exceptions.IllegalVariableEvaluationException;
+import io.kestra.core.http.HttpRequest;
+import io.kestra.core.http.client.HttpClient;
+import io.kestra.core.http.client.configurations.HttpConfiguration;
+import io.kestra.core.http.client.configurations.ProxyConfiguration;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.Task;
 import io.kestra.core.runners.RunContext;
@@ -32,6 +34,8 @@ import io.kestra.core.models.annotations.PluginProperty;
 public abstract class ZendeskConnection extends Task {
 
     protected final static ObjectMapper mapper = JacksonMapper.ofJson();
+
+    private static final int MAX_ERROR_BODY_LENGTH = 500;
 
     public static final String ZENDESK_URL_FORMAT = "%s/api/v2/tickets.json";
 
@@ -66,27 +70,75 @@ public abstract class ZendeskConnection extends Task {
     @ToString.Exclude
     private Property<String> oauthToken;
 
+    @Schema(
+        title = "Proxy",
+        description = """
+            HTTP or SOCKS proxy used to reach Zendesk. Set `type` (`HTTP`, `SOCKS` or `DIRECT`), `address` and `port`, \
+            and optionally `username` and `password` for Basic proxy authentication. \
+            When set, it overrides the worker's system proxy."""
+    )
+    @PluginProperty(group = "connection")
+    private ProxyConfiguration proxy;
+
     public <T> T makeCall(RunContext runContext, String body, Class<T> clazz) throws Exception {
-        try (HttpClient client = HttpClient.newHttpClient()) {
+        var configuration = HttpConfiguration.builder()
+            .proxy(this.proxy)
+            .allowFailed(Property.ofValue(true))
+            .build();
+
+        try (var client = HttpClient.builder().runContext(runContext).configuration(configuration).build()) {
             var url = ZENDESK_URL_FORMAT.formatted(
                 normaliseBase(runContext.render(this.domain).as(String.class).orElseThrow())
             );
 
-            HttpRequest request = HttpRequest.newBuilder()
+            var request = HttpRequest.builder()
                 .uri(URI.create(url))
-                .header("Authorization", getAuthorizationHeader(runContext))
-                .header("Content-Type", "application/json; charset=UTF-8")
-                .POST(HttpRequest.BodyPublishers.ofString(body))
+                .method("POST")
+                .addHeader("Authorization", getAuthorizationHeader(runContext))
+                .body(
+                    HttpRequest.StringRequestBody.builder()
+                        .content(body)
+                        .contentType("application/json")
+                        .charset(StandardCharsets.UTF_8)
+                        .build()
+                )
                 .build();
 
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            var response = client.request(request, String.class);
+            var status = response.getStatus().getCode();
 
-            if (response.statusCode() != 201) {
-                throw new IOException("Failed to create ticket. Response: " + response.body());
+            if (status != 201) {
+                throw new IOException(errorMessage(status, response.getBody()));
             }
 
-            return mapper.readValue(response.body(), clazz);
+            if (response.getBody() == null || response.getBody().isBlank()) {
+                throw new IOException(
+                    "Zendesk returned HTTP 201 with an empty body. Check that `domain` points to the Zendesk API and not to a proxy or gateway page."
+                );
+            }
+
+            return mapper.readValue(response.getBody(), clazz);
         }
+    }
+
+    private static String errorMessage(int status, String body) {
+        var message = new StringBuilder("Failed to create ticket (HTTP " + status + ").");
+
+        if (body != null && !body.isBlank()) {
+            var trimmed = body.strip();
+            var excerpt = trimmed.length() > MAX_ERROR_BODY_LENGTH
+                ? trimmed.substring(0, MAX_ERROR_BODY_LENGTH) + "..."
+                : trimmed;
+            message.append(" Response: ").append(excerpt);
+        }
+
+        if (status == 407) {
+            message.append(" Check `proxy.username` and `proxy.password`.");
+        } else if (status == 401 || status == 403) {
+            message.append(" Check the Zendesk credentials (`username`/`token` or `oauthToken`).");
+        }
+
+        return message.toString();
     }
 
     private String getAuthorizationHeader(RunContext runContext) throws IllegalVariableEvaluationException {
