@@ -51,6 +51,19 @@ class ZendeskConnectionTest {
     }
 
     @Test
+    void emptyOauthTokenFallsBackToBasicAuth() throws Exception {
+        var task = Create.builder()
+            .domain(Property.ofValue("acme.zendesk.com"))
+            .username(Property.ofValue("agent@example.com"))
+            .token(Property.ofValue("api-token"))
+            .oauthToken(Property.ofValue(""))
+            .build();
+
+        // base64("agent@example.com/token:api-token")
+        assertThat(task.getAuthorizationHeader(runContextFactory.of()), is("Basic YWdlbnRAZXhhbXBsZS5jb20vdG9rZW46YXBpLXRva2Vu"));
+    }
+
+    @Test
     void missingCredentialsThrowAnError() {
         var task = Create.builder()
             .domain(Property.ofValue("acme.zendesk.com"))
